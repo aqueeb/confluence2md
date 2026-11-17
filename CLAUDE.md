@@ -15,6 +15,7 @@ confluence2md/
 ├── remote.go                    # --url mode: fetch pages/trees and write Markdown
 ├── confluence/
 │   ├── client.go                # Confluence REST client (pages, children, title lookup)
+│   ├── links.go                 # Rewrite site-relative links to absolute URLs
 │   └── url.go                   # Parse page URLs into base URL + page ID
 ├── converter/
 │   ├── mime.go                  # MIME parsing, HTML extraction
@@ -54,7 +55,8 @@ confluence2md/
 
 ### confluence/
 - `ParsePageURL()` - Handles `/spaces/KEY/pages/ID`, `viewpage.action?pageId=`, and `/display/KEY/Title` links
-- `Client.GetPage()` / `ChildPages()` / `FindPageID()` - v1 REST API calls (works on Cloud and Server/DC)
+- `Client.GetPage()` / `GetPageInfo()` / `ChildPages()` / `FindPageID()` - v1 REST API calls (works on Cloud and Server/DC)
+- `ResolveLinks()` - Make relative `href`/`src` values absolute, leaving `#anchors` alone
 
 ### converter/mime.go
 - `ExtractHTMLFromMIME()` - Parse MIME, decode quoted-printable, return HTML

@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/aqueeb/confluence2md/converter"
 )
@@ -165,8 +166,14 @@ func run(cfg *config) int {
 
 	// Fetch from Confluence
 	if cfg.pageURL != "" {
-		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
+		// Once the first signal has cancelled ctx, go back to the default
+		// handling so a second Ctrl+C exits immediately.
+		go func() {
+			<-ctx.Done()
+			stop()
+		}()
 
 		if err := pullFromConfluence(ctx, cfg); err != nil {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)

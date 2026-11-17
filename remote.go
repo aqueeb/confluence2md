@@ -14,9 +14,11 @@ import (
 	"github.com/aqueeb/confluence2md/converter"
 )
 
-// maxFileNameLength keeps generated names comfortably under filesystem
-// limits once the .md extension and a page ID suffix are added.
-const maxFileNameLength = 100
+// maxFileNameBytes keeps generated names under the 255-byte limit most Linux
+// filesystems have, with room left for the .md extension and a page ID
+// suffix. It's counted in bytes rather than characters because non-Latin
+// titles can take three or four bytes per character.
+const maxFileNameBytes = 200
 
 // pullFromConfluence fetches the page at cfg.pageURL (and optionally
 // everything under it) and writes each page out as Markdown.
@@ -27,7 +29,20 @@ func pullFromConfluence(ctx context.Context, cfg *config) error {
 	}
 
 	client := confluence.NewClient(baseURL, cfg.token, cfg.user)
+	if cfg.verbose {
+		client.OnDeprecation = func(notice string) {
+			fmt.Fprintf(os.Stderr, "Note: %s\n", notice)
+		}
+	}
+
 	id, err := client.ResolveID(ctx, ref)
+	if err != nil {
+		return err
+	}
+
+	// Only the title is needed up front. Page bodies are fetched as each
+	// file is written, so --dry-run never asks Confluence to render them.
+	root, err := client.GetPageInfo(ctx, id)
 	if err != nil {
 		return err
 	}
@@ -41,21 +56,13 @@ func pullFromConfluence(ctx context.Context, cfg *config) error {
 	}
 
 	if !cfg.recursive {
-		page, err := client.GetPage(ctx, id)
-		if err != nil {
-			return err
-		}
 		out := cfg.outputPath
 		if out == "" {
-			out = filepath.Join(cfg.outDir, pageFileName(page.Title, page.ID)+".md")
+			out = filepath.Join(cfg.outDir, pageFileName(root.Title, root.ID)+".md")
 		}
-		return p.writePage(page, out)
+		return p.writePage(ctx, root, out)
 	}
 
-	root, err := client.GetPage(ctx, id)
-	if err != nil {
-		return err
-	}
 	p.pullTree(ctx, root, cfg.outDir, 0)
 	if err := ctx.Err(); err != nil {
 		return err
@@ -92,10 +99,10 @@ type puller struct {
 //
 // Failures on individual pages are reported and skipped so one bad page
 // doesn't stop the whole export.
-func (p *puller) pullTree(ctx context.Context, page *confluence.Page, dir string, depth int) {
+func (p *puller) pullTree(ctx context.Context, page confluence.PageSummary, dir string, depth int) {
 	name := p.uniqueName(dir, page)
-	if err := p.writePage(page, filepath.Join(dir, name+".md")); err != nil {
-		fmt.Fprintf(os.Stderr, "Warning: failed to convert %q: %v\n", page.Title, err)
+	if err := p.writePage(ctx, page, filepath.Join(dir, name+".md")); err != nil {
+		fmt.Fprintf(os.Stderr, "Warning: %q: %v\n", page.Title, err)
 	}
 
 	if p.maxDepth > 0 && depth >= p.maxDepth {
@@ -112,31 +119,34 @@ func (p *puller) pullTree(ctx context.Context, page *confluence.Page, dir string
 		if ctx.Err() != nil {
 			return
 		}
-		childPage, err := p.client.GetPage(ctx, child.ID)
-		if err != nil {
-			p.seen++
-			fmt.Fprintf(os.Stderr, "Warning: failed to fetch %q: %v\n", child.Title, err)
-			continue
-		}
-		p.pullTree(ctx, childPage, filepath.Join(dir, name), depth+1)
+		p.pullTree(ctx, child, filepath.Join(dir, name), depth+1)
 	}
 }
 
-// writePage converts a fetched page and writes it to outputPath.
-func (p *puller) writePage(page *confluence.Page, outputPath string) error {
+// writePage fetches a page's body, converts it and writes it to outputPath.
+func (p *puller) writePage(ctx context.Context, summary confluence.PageSummary, outputPath string) error {
 	p.seen++
 
 	if p.dryRun {
-		fmt.Printf("[dry-run] Would write: %s -> %s\n", page.Title, outputPath)
+		fmt.Printf("[dry-run] Would write: %s -> %s\n", summary.Title, outputPath)
 		p.converted++
 		return nil
 	}
 
 	if p.verbose {
-		fmt.Printf("Converting: %s (id %s) -> %s\n", page.Title, page.ID, outputPath)
+		fmt.Printf("Converting: %s (id %s) -> %s\n", summary.Title, summary.ID, outputPath)
 	}
 
-	markdown, err := converter.ConvertHTMLToMarkdown(page.HTML)
+	page, err := p.client.GetPage(ctx, summary.ID)
+	if err != nil {
+		return fmt.Errorf("failed to fetch: %w", err)
+	}
+
+	// Links to other pages, profiles and images can come through as
+	// site-relative paths, which break once the file leaves Confluence.
+	html := confluence.ResolveLinks(page.HTML, p.client.BaseURL)
+
+	markdown, err := converter.ConvertHTMLToMarkdown(html)
 	if err != nil {
 		return fmt.Errorf("failed to convert to Markdown: %w", err)
 	}
@@ -164,7 +174,7 @@ func (p *puller) writePage(page *confluence.Page, outputPath string) error {
 
 // uniqueName picks a file name for page within dir that hasn't been used yet
 // in this run. Comparison is case-insensitive since macOS and Windows are.
-func (p *puller) uniqueName(dir string, page *confluence.Page) string {
+func (p *puller) uniqueName(dir string, page confluence.PageSummary) string {
 	name := pageFileName(page.Title, page.ID)
 	key := strings.ToLower(filepath.Join(dir, name))
 	if p.used[key] {
@@ -195,11 +205,27 @@ func pageFileName(title, id string) string {
 	}
 
 	name := strings.Trim(b.String(), "-.")
-	if runes := []rune(name); len(runes) > maxFileNameLength {
-		name = strings.TrimRight(string(runes[:maxFileNameLength]), "-.")
+	if len(name) > maxFileNameBytes {
+		name = strings.TrimRight(truncateBytes(name, maxFileNameBytes), "-.")
 	}
 	if name == "" {
 		name = "page-" + id
 	}
 	return name
+}
+
+// truncateBytes shortens s to at most n bytes without cutting a multi-byte
+// character in half.
+func truncateBytes(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	cut := 0
+	for i := range s {
+		if i > n {
+			break
+		}
+		cut = i
+	}
+	return s[:cut]
 }

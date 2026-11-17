@@ -123,7 +123,7 @@ confluence2md --url "<page url>" --recursive --out-dir ./docs
 # Only the page and its direct children
 confluence2md --url "<page url>" --recursive --depth 1 --out-dir ./docs
 
-# List what would be written without writing any files
+# List what would be written. This only fetches page titles, so it's quick even on big trees
 confluence2md --url "<page url>" --recursive --dry-run
 ```
 
@@ -154,9 +154,12 @@ docs/
 - File names come from page titles. Spaces and characters that aren't allowed in file names (`/ \ : * ? " < > | +`) are replaced with `-`.
 - If two sibling pages end up with the same file name, the second one gets its page ID added (`A-B-67890.md`).
 - If a page in the tree fails, confluence2md prints a warning, carries on with the rest, and exits with an error at the end so scripts can tell.
-- Images and attachments aren't downloaded. Image links still point at your Confluence server.
+- Links to other Confluence pages, people and images are turned into full URLs on your Confluence site, so they still work outside Confluence (you may need to be logged in to open them). Links to headings within the same page are left as they are.
+- Images and attachments aren't downloaded.
 
 Pages are fetched in Confluence's `export_view` format. That's the same HTML the Word export uses, so the Markdown matches what you'd get from converting an exported `.doc` file.
+
+On Cloud, Atlassian is gradually retiring the v1 REST API this uses. It still works on `*.atlassian.net` sites. Run with `-v` and confluence2md will print a note if your site reports it as deprecated.
 
 #### Flags for fetching
 
@@ -170,7 +173,7 @@ Pages are fetched in Confluence's `export_view` format. That's the same HTML the
 | `--out-dir <dir>` | Folder to write pages into. Defaults to the current directory |
 | `-o, --output <file>` | Save a single page (no `--recursive`) to this file instead of `<out-dir>/<Page-Title>.md` |
 
-`--verbose` and `--dry-run` work the same as for exported files. `--url` can't be combined with `--dir` or an input file.
+`--verbose` and `--dry-run` work the same as for exported files. With `--url`, `--dry-run` only looks up page titles and never downloads page content. `--url` can't be combined with `--dir` or an input file.
 
 #### Troubleshooting
 
@@ -179,6 +182,7 @@ Pages are fetched in Confluence's `export_view` format. That's the same HTML the
 | `401 unauthorized` | The token is wrong or expired. On Cloud, check that `CONFLUENCE_USER` is set to the email that owns the token. |
 | `403 forbidden` | The token works, but your account can't view that page. |
 | `page not found or not visible with this token` | Either the URL is wrong, or you don't have permission. Confluence answers "not found" in both cases. |
+| Public pages work, but restricted ones say `page not found` | Your token isn't being accepted, and Confluence is quietly showing you the anonymous view instead of returning `401`. This happens on sites that allow anonymous access. Check that the token is correct and hasn't expired, and on Cloud that `CONFLUENCE_USER` is set. Without it, the token is sent in a form Cloud ignores. |
 | `expected JSON but got "text/html"` | The request was redirected to a login page, usually an SSO proxy in front of Confluence. Ask your admin whether token access is allowed through it. |
 | `could not find a page ID in ...` | The URL isn't one of the supported formats above. |
 

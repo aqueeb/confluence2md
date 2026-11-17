@@ -28,6 +28,10 @@ const (
 	// maxRetries is how many times a rate-limited (429) or temporarily
 	// unavailable (503) request is retried before giving up.
 	maxRetries = 3
+
+	// maxRetryWait caps how long we'll wait between retries, so a proxy
+	// sending "Retry-After: 3600" doesn't stall a run for hours.
+	maxRetryWait = 60 * time.Second
 )
 
 // ErrNotFound is returned when the requested page doesn't exist or the token
@@ -49,8 +53,15 @@ type Client struct {
 
 	HTTPClient *http.Client
 
-	// sleep is swapped out in tests so retries don't actually wait.
-	sleep func(time.Duration)
+	// OnDeprecation, if set, is called once the first time Confluence marks
+	// a response as deprecated. Atlassian is retiring the v1 API on Cloud and
+	// says so in the response headers well before endpoints stop working.
+	OnDeprecation    func(notice string)
+	warnedDeprecated bool
+
+	// sleep waits between retries. It returns early with ctx.Err() if the
+	// context is cancelled, and is swapped out in tests.
+	sleep func(context.Context, time.Duration) error
 }
 
 // NewClient returns a client for the given site.
@@ -60,7 +71,7 @@ func NewClient(baseURL, token, user string) *Client {
 		Token:      token,
 		User:       user,
 		HTTPClient: &http.Client{Timeout: defaultTimeout},
-		sleep:      time.Sleep,
+		sleep:      sleepContext,
 	}
 }
 
@@ -82,6 +93,7 @@ type PageSummary struct {
 
 type contentResponse struct {
 	ID    string `json:"id"`
+	Type  string `json:"type"`
 	Title string `json:"title"`
 	Space struct {
 		Key string `json:"key"`
@@ -100,12 +112,11 @@ type listResponse struct {
 	} `json:"_links"`
 }
 
-// GetPage fetches a page and its rendered body.
+// GetPage fetches a page (or blog post) and its rendered body.
 func (c *Client) GetPage(ctx context.Context, id string) (*Page, error) {
-	var resp contentResponse
-	path := "/rest/api/content/" + url.PathEscape(id) + "?expand=body.export_view,space"
-	if err := c.getJSON(ctx, path, &resp); err != nil {
-		return nil, fmt.Errorf("fetching page %s: %w", id, err)
+	resp, err := c.getContent(ctx, id, "body.export_view,space")
+	if err != nil {
+		return nil, err
 	}
 	return &Page{
 		ID:       resp.ID,
@@ -113,6 +124,36 @@ func (c *Client) GetPage(ctx context.Context, id string) (*Page, error) {
 		SpaceKey: resp.Space.Key,
 		HTML:     resp.Body.ExportView.Value,
 	}, nil
+}
+
+// GetPageInfo fetches a page's ID and title without rendering its body,
+// which is much cheaper for the server on large pages.
+func (c *Client) GetPageInfo(ctx context.Context, id string) (PageSummary, error) {
+	resp, err := c.getContent(ctx, id, "")
+	if err != nil {
+		return PageSummary{}, err
+	}
+	return PageSummary{ID: resp.ID, Title: resp.Title}, nil
+}
+
+func (c *Client) getContent(ctx context.Context, id, expand string) (*contentResponse, error) {
+	path := "/rest/api/content/" + url.PathEscape(id)
+	if expand != "" {
+		path += "?expand=" + expand
+	}
+
+	var resp contentResponse
+	if err := c.getJSON(ctx, path, &resp); err != nil {
+		return nil, fmt.Errorf("fetching page %s: %w", id, err)
+	}
+
+	// Attachments, comments and other content types share the same endpoint,
+	// so an ID copied from the wrong place would otherwise "convert" fine
+	// into an empty file.
+	if resp.Type != "page" && resp.Type != "blogpost" {
+		return nil, fmt.Errorf("content %s is a %q, not a page or blog post", id, resp.Type)
+	}
+	return &resp, nil
 }
 
 // ChildPages returns the direct children of a page, following pagination.
@@ -177,11 +218,14 @@ func (c *Client) getJSON(ctx context.Context, path string, out interface{}) erro
 		if err != nil {
 			return err
 		}
+		c.checkDeprecation(resp.Header)
 
 		if (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable) && attempt < maxRetries {
 			wait := retryAfter(resp.Header.Get("Retry-After"), attempt)
 			_ = resp.Body.Close()
-			c.sleep(wait)
+			if err := c.sleep(ctx, wait); err != nil {
+				return err
+			}
 			continue
 		}
 
@@ -189,6 +233,26 @@ func (c *Client) getJSON(ctx context.Context, path string, out interface{}) erro
 		_ = resp.Body.Close()
 		return err
 	}
+}
+
+// checkDeprecation reports the first deprecation notice Confluence sends.
+// Cloud marks deprecated endpoints with a "Deprecation" header and usually
+// a "Warning: 299 ..." header explaining what's changing.
+func (c *Client) checkDeprecation(h http.Header) {
+	if c.OnDeprecation == nil || c.warnedDeprecated {
+		return
+	}
+	warning := h.Get("Warning")
+	if h.Get("Deprecation") == "" && !strings.HasPrefix(warning, "299") {
+		return
+	}
+	c.warnedDeprecated = true
+
+	notice := "Confluence reports that the REST API used here is deprecated"
+	if warning != "" {
+		notice += ": " + warning
+	}
+	c.OnDeprecation(notice)
 }
 
 func decodeResponse(resp *http.Response, out interface{}) error {
@@ -217,10 +281,35 @@ func decodeResponse(resp *http.Response, out interface{}) error {
 }
 
 // retryAfter works out how long to wait before retrying. It honours a
-// Retry-After header in seconds and otherwise backs off 1s, 2s, 4s...
+// Retry-After header given either in seconds or as an HTTP date, and
+// otherwise backs off 1s, 2s, 4s... The result never exceeds maxRetryWait.
 func retryAfter(header string, attempt int) time.Duration {
-	if secs, err := strconv.Atoi(strings.TrimSpace(header)); err == nil && secs >= 0 {
-		return time.Duration(secs) * time.Second
+	header = strings.TrimSpace(header)
+	wait := time.Second << attempt
+
+	if secs, err := strconv.Atoi(header); err == nil && secs >= 0 {
+		wait = time.Duration(secs) * time.Second
+	} else if at, err := http.ParseTime(header); err == nil {
+		wait = time.Until(at)
+		if wait < 0 {
+			wait = 0
+		}
 	}
-	return time.Second << attempt
+
+	if wait > maxRetryWait {
+		wait = maxRetryWait
+	}
+	return wait
+}
+
+// sleepContext waits for d, or until ctx is cancelled.
+func sleepContext(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
 }

@@ -12,12 +12,15 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/aqueeb/confluence2md/converter"
 )
 
 type fakePage struct {
+	typ      string // defaults to "page"
 	title    string
 	body     string
 	children []string
@@ -31,19 +34,27 @@ type fakePage struct {
 //	├── 3 API: v2/beta
 //	├── 5 A/B          (sanitizes to the same name as 6)
 //	└── 6 A:B
-func fakeConfluence(t *testing.T) *httptest.Server {
+//
+// 7 is an attachment, which should be refused if someone points --url at it.
+//
+// Like Confluence Cloud, every response carries deprecation headers.
+func fakeConfluence(t *testing.T) *fakeServer {
 	t.Helper()
 	pages := map[string]fakePage{
 		"1": {title: "Team Home", body: "<p>Welcome</p>", children: []string{"2", "3", "5", "6"}},
 		"2": {title: "Getting Started", body: "<h2>Intro</h2><p>Read this first.</p>", children: []string{"4"}},
 		"3": {title: "API: v2/beta", body: "<ul><li>one</li><li>two</li></ul>"},
-		"4": {title: "Setup", body: "<p>Install things.</p>"},
+		"4": {title: "Setup", body: `<p>Install things.</p><p><a href='#Install'>Jump</a> or go <a href="/wiki/spaces/ENG/pages/2/Getting+Started">back</a>.</p>`},
 		"5": {title: "A/B", body: "<p>slash</p>"},
 		"6": {title: "A:B", body: "<p>colon</p>"},
+		"7": {title: "diagram.png", typ: "attachment"},
 	}
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	fs := &fakeServer{}
+	fs.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Deprecation", "true")
+		w.Header().Set("Warning", `299 - "Deprecated API"`)
 		rest := strings.TrimPrefix(r.URL.Path, "/wiki/rest/api/content/")
 		parts := strings.Split(rest, "/")
 		page, ok := pages[parts[0]]
@@ -61,18 +72,34 @@ func fakeConfluence(t *testing.T) *httptest.Server {
 			return
 		}
 
-		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+		typ := page.typ
+		if typ == "" {
+			typ = "page"
+		}
+		resp := map[string]interface{}{
 			"id":    parts[0],
+			"type":  typ,
 			"title": page.title,
 			"space": map[string]string{"key": "ENG"},
-			"body":  map[string]interface{}{"export_view": map[string]string{"value": page.body}},
-		})
+		}
+		if strings.Contains(r.URL.Query().Get("expand"), "body.export_view") {
+			fs.bodyFetches.Add(1)
+			resp["body"] = map[string]interface{}{"export_view": map[string]string{"value": page.body}}
+		}
+		_ = json.NewEncoder(w).Encode(resp)
 	}))
-	t.Cleanup(srv.Close)
-	return srv
+	t.Cleanup(fs.Close)
+	return fs
 }
 
-func pageURL(srv *httptest.Server, id string) string {
+// fakeServer is the test Confluence plus a count of how many times a page
+// body was requested, which is the expensive part for a real server.
+type fakeServer struct {
+	*httptest.Server
+	bodyFetches atomic.Int32
+}
+
+func pageURL(srv *fakeServer, id string) string {
 	return srv.URL + "/wiki/spaces/ENG/pages/" + id + "/whatever"
 }
 
@@ -225,6 +252,74 @@ func TestPullFromConfluence_DryRun(t *testing.T) {
 	if !strings.Contains(string(out), "Converted 6/6 pages") {
 		t.Errorf("expected summary line, got:\n%s", out)
 	}
+	if n := srv.bodyFetches.Load(); n != 0 {
+		t.Errorf("dry run should not fetch page bodies, fetched %d", n)
+	}
+}
+
+func TestPullFromConfluence_FetchesEachBodyOnce(t *testing.T) {
+	skipWithoutPandoc(t)
+	quietly(t)
+	srv := fakeConfluence(t)
+
+	cfg := &config{pageURL: pageURL(srv, "1"), recursive: true, outDir: t.TempDir()}
+	if err := pullFromConfluence(context.Background(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	if n := srv.bodyFetches.Load(); n != 6 {
+		t.Errorf("expected one body fetch per page (6), got %d", n)
+	}
+}
+
+func TestPullFromConfluence_ResolvesRelativeLinks(t *testing.T) {
+	skipWithoutPandoc(t)
+	quietly(t)
+	srv := fakeConfluence(t)
+	outDir := t.TempDir()
+
+	cfg := &config{pageURL: pageURL(srv, "4"), outDir: outDir}
+	if err := pullFromConfluence(context.Background(), cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	md, _ := os.ReadFile(filepath.Join(outDir, "Setup.md"))
+	wantLink := "(" + srv.URL + "/wiki/spaces/ENG/pages/2/Getting+Started)"
+	if !strings.Contains(string(md), wantLink) {
+		t.Errorf("expected absolute link %s, got:\n%s", wantLink, md)
+	}
+	if !strings.Contains(string(md), "(#Install)") {
+		t.Errorf("expected in-page anchor to be left alone, got:\n%s", md)
+	}
+}
+
+func TestPullFromConfluence_DeprecationNotice(t *testing.T) {
+	srv := fakeConfluence(t)
+
+	run := func(verbose bool) string {
+		oldOut, oldErr := os.Stdout, os.Stderr
+		devNull, _ := os.Open(os.DevNull)
+		r, w, _ := os.Pipe()
+		os.Stdout, os.Stderr = devNull, w
+
+		cfg := &config{pageURL: pageURL(srv, "1"), recursive: true, dryRun: true, verbose: verbose, outDir: t.TempDir()}
+		err := pullFromConfluence(context.Background(), cfg)
+
+		_ = w.Close()
+		os.Stdout, os.Stderr = oldOut, oldErr
+		_ = devNull.Close()
+		out, _ := io.ReadAll(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(out)
+	}
+
+	if out := run(true); strings.Count(out, "deprecated") != 1 {
+		t.Errorf("verbose run should print the deprecation notice once, got:\n%s", out)
+	}
+	if out := run(false); strings.Contains(out, "deprecated") {
+		t.Errorf("non-verbose run should stay quiet, got:\n%s", out)
+	}
 }
 
 func TestPullFromConfluence_MissingPage(t *testing.T) {
@@ -233,6 +328,20 @@ func TestPullFromConfluence_MissingPage(t *testing.T) {
 	err := pullFromConfluence(context.Background(), cfg)
 	if err == nil || !strings.Contains(err.Error(), "not found") {
 		t.Errorf("expected not found error, got %v", err)
+	}
+}
+
+func TestPullFromConfluence_RefusesAttachment(t *testing.T) {
+	srv := fakeConfluence(t)
+	outDir := t.TempDir()
+	cfg := &config{pageURL: pageURL(srv, "7"), outDir: outDir}
+
+	err := pullFromConfluence(context.Background(), cfg)
+	if err == nil || !strings.Contains(err.Error(), "attachment") {
+		t.Errorf("expected an error naming the attachment type, got %v", err)
+	}
+	if files := listFiles(t, outDir); len(files) != 0 {
+		t.Errorf("nothing should be written for an attachment, got %v", files)
 	}
 }
 
@@ -257,11 +366,16 @@ func TestPageFileName(t *testing.T) {
 		{"Café résumé", "Café-résumé"},
 		{"???", "page-123"},
 		{"", "page-123"},
-		{strings.Repeat("a", 150), strings.Repeat("a", maxFileNameLength)},
+		{strings.Repeat("a", 250), strings.Repeat("a", maxFileNameBytes)},
+		// 3 bytes per character, so 66 of them fit in 200 bytes
+		{strings.Repeat("漢", 100), strings.Repeat("漢", 66)},
 	}
 	for _, tt := range tests {
 		if got := pageFileName(tt.title, "123"); got != tt.want {
 			t.Errorf("pageFileName(%q) = %q, want %q", tt.title, got, tt.want)
+		}
+		if got := pageFileName(tt.title, "123"); len(got) > maxFileNameBytes || !utf8.ValidString(got) {
+			t.Errorf("pageFileName(%q) = %q is too long or not valid UTF-8", tt.title, got)
 		}
 	}
 }
