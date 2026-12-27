@@ -68,7 +68,11 @@ func pullFromConfluence(ctx context.Context, cfg *config) error {
 		return err
 	}
 
-	fmt.Printf("\nConverted %d/%d pages\n", p.converted, p.seen)
+	if cfg.dryRun {
+		fmt.Printf("\nWould write %d pages\n", p.seen)
+	} else {
+		fmt.Printf("\nConverted %d/%d pages\n", p.converted, p.seen)
+	}
 
 	// A failed child listing hides a whole subtree, so those pages never
 	// show up in seen. Count it separately or the run would look complete.

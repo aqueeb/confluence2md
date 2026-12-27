@@ -249,7 +249,10 @@ func TestPullFromConfluence_DryRun(t *testing.T) {
 	if !strings.Contains(string(out), "[dry-run] Would write: Setup") {
 		t.Errorf("expected dry-run output for nested page, got:\n%s", out)
 	}
-	if !strings.Contains(string(out), "Converted 6/6 pages") {
+	if strings.Contains(string(out), "Converted") {
+		t.Errorf("dry run should not claim anything was converted, got:\n%s", out)
+	}
+	if !strings.Contains(string(out), "Would write 6 pages") {
 		t.Errorf("expected summary line, got:\n%s", out)
 	}
 	if n := srv.bodyFetches.Load(); n != 0 {
@@ -440,6 +443,17 @@ func TestParseFlags_Confluence(t *testing.T) {
 	}
 }
 
+// Credentials left in the environment must not get in the way of converting
+// local files.
+func TestParseFlags_EnvCredentialsWithoutURL(t *testing.T) {
+	t.Setenv("CONFLUENCE_TOKEN", "from-env")
+	t.Setenv("CONFLUENCE_USER", "me@example.com")
+
+	if _, err := parseFlags([]string{"input.doc"}, io.Discard); err != nil {
+		t.Errorf("env credentials alone should be fine, got %v", err)
+	}
+}
+
 func TestParseFlags_ConfluenceConflicts(t *testing.T) {
 	bad := [][]string{
 		{"--recursive", "input.doc"},
@@ -447,6 +461,12 @@ func TestParseFlags_ConfluenceConflicts(t *testing.T) {
 		{"--url", "u", "input.doc"},
 		{"--url", "u", "-r", "-o", "out.md"},
 		{"--url", "u", "--depth", "-1"},
+		{"--url", "u", "--depth", "2"},
+		{"--url", "u", "--out-dir", "docs", "-o", "out.md"},
+		{"--token", "t", "input.doc"},
+		{"--user", "me@example.com", "input.doc"},
+		{"--depth", "2", "input.doc"},
+		{"--out-dir", "docs", "--dir", "exports"},
 	}
 	for _, args := range bad {
 		if _, err := parseFlags(args, io.Discard); err == nil {

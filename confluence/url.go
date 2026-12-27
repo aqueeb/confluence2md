@@ -39,13 +39,14 @@ func ParsePageURL(raw string) (string, PageRef, error) {
 	site := u.Scheme + "://" + u.Host
 	path := u.EscapedPath()
 
-	// ?pageId= works on every Server/DC URL that has it, regardless of path
+	// ?pageId= names the page outright, so only the site root has to be
+	// worked out from the path.
 	if id := u.Query().Get("pageId"); id != "" {
-		prefix := path
-		if i := strings.Index(path, "/pages/"); i >= 0 {
-			prefix = path[:i]
+		i := siteRootEnd(path)
+		if i < 0 {
+			return "", PageRef{}, fmt.Errorf("found pageId=%s in %q but could not tell where the Confluence site root ends (expected a path containing /pages/, /plugins/, /spaces/ or /display/)", id, raw)
 		}
-		return site + prefix, PageRef{ID: id}, nil
+		return site + path[:i], PageRef{ID: id}, nil
 	}
 
 	// Cloud (and newer DC): /spaces/KEY/pages/ID[/Title]
@@ -73,6 +74,20 @@ func ParsePageURL(raw string) (string, PageRef, error) {
 	}
 
 	return "", PageRef{}, fmt.Errorf("could not find a page ID in %q (expected a /spaces/KEY/pages/ID, viewpage.action?pageId=ID or /display/KEY/Title link)", raw)
+}
+
+// siteRootEnd returns where the site root (host plus any context path) ends
+// in path: the start of the first segment known to belong to Confluence
+// itself. It returns -1 if there is no such segment, in which case guessing
+// would send API requests to the wrong place.
+func siteRootEnd(path string) int {
+	end := -1
+	for _, marker := range []string{"/pages/", "/plugins/", "/spaces/", "/display/"} {
+		if i := strings.Index(path, marker); i >= 0 && (end < 0 || i < end) {
+			end = i
+		}
+	}
+	return end
 }
 
 func isNumeric(s string) bool {

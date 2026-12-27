@@ -39,6 +39,10 @@ type config struct {
 	recursive bool
 	depth     int
 	outDir    string
+
+	// explicit holds the names of flags given on the command line, so a flag
+	// that would have no effect can be reported instead of quietly ignored.
+	explicit map[string]bool
 }
 
 // parseFlags parses command-line flags and returns a config.
@@ -116,7 +120,9 @@ func parseFlags(args []string, output io.Writer) (*config, error) {
 		recursive:   *recursive || *recursiveLong,
 		depth:       *depth,
 		outDir:      *outDir,
+		explicit:    make(map[string]bool),
 	}
+	fs.Visit(func(f *flag.Flag) { cfg.explicit[f.Name] = true })
 
 	if err := cfg.validate(); err != nil {
 		fmt.Fprintf(output, "Error: %v\n", err)
@@ -131,6 +137,13 @@ func (c *config) validate() error {
 		if c.recursive {
 			return fmt.Errorf("--recursive only works with --url")
 		}
+		// Only flags typed on the command line count here: CONFLUENCE_TOKEN
+		// and CONFLUENCE_USER are often left set in the environment.
+		for _, name := range []string{"token", "user", "depth", "out-dir"} {
+			if c.explicit[name] {
+				return fmt.Errorf("--%s only works with --url", name)
+			}
+		}
 		return nil
 	}
 	if c.dirMode != "" || len(c.args) > 0 {
@@ -141,6 +154,12 @@ func (c *config) validate() error {
 	}
 	if c.depth < 0 {
 		return fmt.Errorf("--depth can't be negative")
+	}
+	if c.explicit["depth"] && !c.recursive {
+		return fmt.Errorf("--depth only works with --recursive")
+	}
+	if c.explicit["out-dir"] && c.outputPath != "" {
+		return fmt.Errorf("--out-dir has no effect with -o/--output; put the directory in the -o path instead")
 	}
 	return nil
 }
