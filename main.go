@@ -3,12 +3,15 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/aqueeb/confluence2md/converter"
 )
@@ -28,6 +31,14 @@ type config struct {
 	dryRun      bool
 	showVersion bool
 	args        []string
+
+	// Pulling straight from Confluence instead of converting local files
+	pageURL   string
+	token     string
+	user      string
+	recursive bool
+	depth     int
+	outDir    string
 }
 
 // parseFlags parses command-line flags and returns a config.
@@ -43,12 +54,20 @@ func parseFlags(args []string, output io.Writer) (*config, error) {
 	verboseLong := fs.Bool("verbose", false, "Verbose output")
 	dryRun := fs.Bool("dry-run", false, "Show what would be converted without writing")
 	showVersion := fs.Bool("version", false, "Show version")
+	pageURL := fs.String("url", "", "Fetch this Confluence page and convert it (paste the `URL` from your browser)")
+	token := fs.String("token", "", "Personal access `token` (Server/DC) or API token (Cloud) for --url (default: $CONFLUENCE_TOKEN)")
+	user := fs.String("user", "", "Atlassian account `email`, only needed for Cloud (default: $CONFLUENCE_USER)")
+	recursive := fs.Bool("r", false, "Same as --recursive")
+	recursiveLong := fs.Bool("recursive", false, "With --url, also fetch every page below that page")
+	depth := fs.Int("depth", 0, "With --recursive, how many `levels` below the page to fetch (0 = no limit)")
+	outDir := fs.String("out-dir", ".", "With --url, `directory` to write pages into")
 
 	fs.Usage = func() {
 		fmt.Fprintf(output, "confluence2md - Convert Confluence MIME exports to Markdown\n\n")
 		fmt.Fprintf(output, "Usage:\n")
 		fmt.Fprintf(output, "  confluence2md [flags] <input.doc>\n")
-		fmt.Fprintf(output, "  confluence2md --dir <directory>\n\n")
+		fmt.Fprintf(output, "  confluence2md --dir <directory>\n")
+		fmt.Fprintf(output, "  confluence2md --url <page url> [--recursive]\n\n")
 		fmt.Fprintf(output, "Flags:\n")
 		fs.PrintDefaults()
 		fmt.Fprintf(output, "\nExamples:\n")
@@ -56,6 +75,11 @@ func parseFlags(args []string, output io.Writer) (*config, error) {
 		fmt.Fprintf(output, "  confluence2md document.doc -o output.md       Convert with custom output\n")
 		fmt.Fprintf(output, "  confluence2md --dir ./docs                    Convert all .doc files in directory\n")
 		fmt.Fprintf(output, "  confluence2md --dir ./docs --dry-run          Preview conversions\n")
+		fmt.Fprintf(output, "\nFetching from Confluence (set CONFLUENCE_TOKEN first, plus CONFLUENCE_USER on Cloud):\n")
+		fmt.Fprintf(output, "  confluence2md --url \"<page url>\"                               Fetch one page\n")
+		fmt.Fprintf(output, "  confluence2md --url \"<page url>\" -o page.md                    Fetch one page to a chosen file\n")
+		fmt.Fprintf(output, "  confluence2md --url \"<page url>\" -r --out-dir ./docs           Fetch a page and all pages below it\n")
+		fmt.Fprintf(output, "  confluence2md --url \"<page url>\" -r --depth 1 --dry-run        Preview a page and its direct children\n")
 	}
 
 	if err := fs.Parse(args); err != nil {
@@ -69,14 +93,56 @@ func parseFlags(args []string, output io.Writer) (*config, error) {
 	}
 	isVerbose := *verbose || *verboseLong
 
-	return &config{
+	// Prefer env vars for credentials so tokens don't end up in shell history
+	tok := *token
+	if tok == "" {
+		tok = os.Getenv("CONFLUENCE_TOKEN")
+	}
+	usr := *user
+	if usr == "" {
+		usr = os.Getenv("CONFLUENCE_USER")
+	}
+
+	cfg := &config{
 		outputPath:  outPath,
 		dirMode:     *dirMode,
 		verbose:     isVerbose,
 		dryRun:      *dryRun,
 		showVersion: *showVersion,
 		args:        fs.Args(),
-	}, nil
+		pageURL:     *pageURL,
+		token:       tok,
+		user:        usr,
+		recursive:   *recursive || *recursiveLong,
+		depth:       *depth,
+		outDir:      *outDir,
+	}
+
+	if err := cfg.validate(); err != nil {
+		fmt.Fprintf(output, "Error: %v\n", err)
+		return nil, err
+	}
+	return cfg, nil
+}
+
+// validate rejects flag combinations that don't make sense together.
+func (c *config) validate() error {
+	if c.pageURL == "" {
+		if c.recursive {
+			return fmt.Errorf("--recursive only works with --url")
+		}
+		return nil
+	}
+	if c.dirMode != "" || len(c.args) > 0 {
+		return fmt.Errorf("--url can't be combined with --dir or an input file")
+	}
+	if c.recursive && c.outputPath != "" {
+		return fmt.Errorf("-o/--output writes a single file; use --out-dir with --recursive")
+	}
+	if c.depth < 0 {
+		return fmt.Errorf("--depth can't be negative")
+	}
+	return nil
 }
 
 // run executes the main logic and returns an exit code.
@@ -98,6 +164,27 @@ func run(cfg *config) int {
 		return 1
 	}
 
+	// Fetch from Confluence
+	if cfg.pageURL != "" {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		// Once the first signal has cancelled ctx, go back to the default
+		// handling so a second Ctrl+C exits immediately.
+		go func() {
+			<-ctx.Done()
+			stop()
+		}()
+
+		if err := pullFromConfluence(ctx, cfg); err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			return 1
+		}
+		if !cfg.dryRun {
+			printStarPrompt()
+		}
+		return 0
+	}
+
 	// Directory mode
 	if cfg.dirMode != "" {
 		if err := convertDirectory(cfg.dirMode, cfg.verbose, cfg.dryRun); err != nil {
@@ -115,7 +202,8 @@ func run(cfg *config) int {
 		fmt.Fprintf(os.Stderr, "confluence2md - Convert Confluence MIME exports to Markdown\n\n")
 		fmt.Fprintf(os.Stderr, "Usage:\n")
 		fmt.Fprintf(os.Stderr, "  confluence2md [flags] <input.doc>\n")
-		fmt.Fprintf(os.Stderr, "  confluence2md --dir <directory>\n\n")
+		fmt.Fprintf(os.Stderr, "  confluence2md --dir <directory>\n")
+		fmt.Fprintf(os.Stderr, "  confluence2md --url <page url> [--recursive]\n\n")
 		fmt.Fprintf(os.Stderr, "Run 'confluence2md --help' for more information.\n")
 		return 1
 	}
