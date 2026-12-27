@@ -249,7 +249,10 @@ func TestPullFromConfluence_DryRun(t *testing.T) {
 	if !strings.Contains(string(out), "[dry-run] Would write: Setup") {
 		t.Errorf("expected dry-run output for nested page, got:\n%s", out)
 	}
-	if !strings.Contains(string(out), "Converted 6/6 pages") {
+	if strings.Contains(string(out), "Converted") {
+		t.Errorf("dry run should not claim anything was converted, got:\n%s", out)
+	}
+	if !strings.Contains(string(out), "Would write 6 pages") {
 		t.Errorf("expected summary line, got:\n%s", out)
 	}
 	if n := srv.bodyFetches.Load(); n != 0 {
@@ -345,6 +348,42 @@ func TestPullFromConfluence_RefusesAttachment(t *testing.T) {
 	}
 }
 
+// If the children of a page can't be listed, everything below it is
+// missing from the output, so the run must not report success.
+func TestPullFromConfluence_ChildListingFailure(t *testing.T) {
+	quietly(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/wiki/rest/api/content/1":
+			_, _ = io.WriteString(w, `{"id":"1","type":"page","title":"Root"}`)
+		case "/wiki/rest/api/content/1/child/page":
+			_, _ = io.WriteString(w, `{"results":[{"id":"2","title":"Two"},{"id":"3","title":"Three"}]}`)
+		case "/wiki/rest/api/content/2/child/page":
+			http.Error(w, "boom", http.StatusInternalServerError)
+		case "/wiki/rest/api/content/3/child/page":
+			_, _ = io.WriteString(w, `{"results":[]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	cfg := &config{
+		pageURL:   srv.URL + "/wiki/spaces/ENG/pages/1/Root",
+		recursive: true,
+		dryRun:    true,
+		outDir:    t.TempDir(),
+	}
+	err := pullFromConfluence(context.Background(), cfg)
+	if err == nil {
+		t.Fatal("expected an error when a child listing fails")
+	}
+	if !strings.Contains(err.Error(), "children of 1 page(s) could not be listed") {
+		t.Errorf("error should say a subtree was skipped, got %v", err)
+	}
+}
+
 func TestPullFromConfluence_BadURL(t *testing.T) {
 	cfg := &config{pageURL: "https://example.com/nothing/here", outDir: t.TempDir()}
 	if err := pullFromConfluence(context.Background(), cfg); err == nil {
@@ -404,6 +443,17 @@ func TestParseFlags_Confluence(t *testing.T) {
 	}
 }
 
+// Credentials left in the environment must not get in the way of converting
+// local files.
+func TestParseFlags_EnvCredentialsWithoutURL(t *testing.T) {
+	t.Setenv("CONFLUENCE_TOKEN", "from-env")
+	t.Setenv("CONFLUENCE_USER", "me@example.com")
+
+	if _, err := parseFlags([]string{"input.doc"}, io.Discard); err != nil {
+		t.Errorf("env credentials alone should be fine, got %v", err)
+	}
+}
+
 func TestParseFlags_ConfluenceConflicts(t *testing.T) {
 	bad := [][]string{
 		{"--recursive", "input.doc"},
@@ -411,6 +461,12 @@ func TestParseFlags_ConfluenceConflicts(t *testing.T) {
 		{"--url", "u", "input.doc"},
 		{"--url", "u", "-r", "-o", "out.md"},
 		{"--url", "u", "--depth", "-1"},
+		{"--url", "u", "--depth", "2"},
+		{"--url", "u", "--out-dir", "docs", "-o", "out.md"},
+		{"--token", "t", "input.doc"},
+		{"--user", "me@example.com", "input.doc"},
+		{"--depth", "2", "input.doc"},
+		{"--out-dir", "docs", "--dir", "exports"},
 	}
 	for _, args := range bad {
 		if _, err := parseFlags(args, io.Discard); err == nil {

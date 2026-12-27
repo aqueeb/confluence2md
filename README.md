@@ -173,7 +173,7 @@ On Cloud, Atlassian is gradually retiring the v1 REST API this uses. It still wo
 | `--out-dir <dir>` | Folder to write pages into. Defaults to the current directory |
 | `-o, --output <file>` | Save a single page (no `--recursive`) to this file instead of `<out-dir>/<Page-Title>.md` |
 
-`--verbose` and `--dry-run` work the same as for exported files. With `--url`, `--dry-run` only looks up page titles and never downloads page content. `--url` can't be combined with `--dir` or an input file.
+`--verbose` and `--dry-run` work the same as for exported files. With `--url`, `--dry-run` only looks up page titles and never downloads page content. `--url` can't be combined with `--dir` or an input file. Flags that would have no effect are reported as errors: the fetching flags without `--url`, `--depth` without `--recursive`, and `--out-dir` together with `-o`.
 
 #### Troubleshooting
 
