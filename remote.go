@@ -69,8 +69,18 @@ func pullFromConfluence(ctx context.Context, cfg *config) error {
 	}
 
 	fmt.Printf("\nConverted %d/%d pages\n", p.converted, p.seen)
-	if p.converted < p.seen {
-		return fmt.Errorf("%d page(s) failed, see warnings above", p.seen-p.converted)
+
+	// A failed child listing hides a whole subtree, so those pages never
+	// show up in seen. Count it separately or the run would look complete.
+	var problems []string
+	if failed := p.seen - p.converted; failed > 0 {
+		problems = append(problems, fmt.Sprintf("%d page(s) failed", failed))
+	}
+	if p.listFailures > 0 {
+		problems = append(problems, fmt.Sprintf("the children of %d page(s) could not be listed, so the pages below them were skipped", p.listFailures))
+	}
+	if len(problems) > 0 {
+		return fmt.Errorf("%s, see warnings above", strings.Join(problems, "; "))
 	}
 	return nil
 }
@@ -88,6 +98,9 @@ type puller struct {
 
 	seen      int
 	converted int
+
+	// listFailures counts pages whose children couldn't be listed.
+	listFailures int
 }
 
 // pullTree writes page into dir, then recurses into its children. A page
@@ -112,6 +125,7 @@ func (p *puller) pullTree(ctx context.Context, page confluence.PageSummary, dir 
 	children, err := p.client.ChildPages(ctx, page.ID)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Warning: skipping children of %q: %v\n", page.Title, err)
+		p.listFailures++
 		return
 	}
 

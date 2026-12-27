@@ -345,6 +345,42 @@ func TestPullFromConfluence_RefusesAttachment(t *testing.T) {
 	}
 }
 
+// If the children of a page can't be listed, everything below it is
+// missing from the output, so the run must not report success.
+func TestPullFromConfluence_ChildListingFailure(t *testing.T) {
+	quietly(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/wiki/rest/api/content/1":
+			_, _ = io.WriteString(w, `{"id":"1","type":"page","title":"Root"}`)
+		case "/wiki/rest/api/content/1/child/page":
+			_, _ = io.WriteString(w, `{"results":[{"id":"2","title":"Two"},{"id":"3","title":"Three"}]}`)
+		case "/wiki/rest/api/content/2/child/page":
+			http.Error(w, "boom", http.StatusInternalServerError)
+		case "/wiki/rest/api/content/3/child/page":
+			_, _ = io.WriteString(w, `{"results":[]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	cfg := &config{
+		pageURL:   srv.URL + "/wiki/spaces/ENG/pages/1/Root",
+		recursive: true,
+		dryRun:    true,
+		outDir:    t.TempDir(),
+	}
+	err := pullFromConfluence(context.Background(), cfg)
+	if err == nil {
+		t.Fatal("expected an error when a child listing fails")
+	}
+	if !strings.Contains(err.Error(), "children of 1 page(s) could not be listed") {
+		t.Errorf("error should say a subtree was skipped, got %v", err)
+	}
+}
+
 func TestPullFromConfluence_BadURL(t *testing.T) {
 	cfg := &config{pageURL: "https://example.com/nothing/here", outDir: t.TempDir()}
 	if err := pullFromConfluence(context.Background(), cfg); err == nil {
